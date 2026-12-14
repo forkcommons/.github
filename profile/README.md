@@ -1,6 +1,6 @@
 ## Fork Commons
 
-Free, open-source software that people and public institutions can depend on, and that can't be taken away from them.
+Free, open-source software for town halls, local newsrooms, public media and shared workshops, held in trust for the public.
 
 When a product people rely on gets bought and squeezed (prices up, staff and features cut), its users are stuck. Fork Commons builds free, open-source alternatives so there is always a way out.
 
@@ -9,14 +9,24 @@ When a product people rely on gets bought and squeezed (prices up, staff and fea
 - **Run it yourself, or have it hosted.** Your data and your setup stay yours.
 - **Built to last:** we're forming a nonprofit to hold the code and the name in trust for the public.
 
-**Two programs**
-- **Fork Commons:** everyday software for people, community groups and small organizations.
-- **TownLight:** software for governments, schools, libraries and public media.
-
 We work with existing open-source projects first and build only where nothing exists.
 
-### Projects
+### See it working today
 
-[**CuePorch**](https://github.com/ForkCommons/CuePorch) is an open-source video publishing platform for creators, arts organizations and public media. Full Vimeo parity is in development.
+[**CivicCast Brief**](https://civiccastbrief.org) publishes a cited recap, a news story and a podcast episode for each public meeting in eight Colorado towns: Longmont, Boulder, Louisville, Lafayette, Lyons, Nederland, Superior and Erie. Every paragraph, vote and quote links to the second in the video where it was said, and there's nothing to install to read it. [Code](https://github.com/scottconverse/civiccast-brief) · [Set it up for your town](https://github.com/scottconverse/civiccast-brief/blob/main/docs/set-up-a-city.md)
 
-Early days. More soon at [forkcommons.org](https://forkcommons.org).
+### Five programs
+
+- [**TownLight**](https://forkcommons.org/townlight.html): a municipal operations suite for town halls, clerks, planners and public media stations, installed on the town's own computer and run by its own staff.
+- [**Local News Network**](https://forkcommons.org/local-news.html): tools that turn public meetings, packets and minutes into a public record anyone can search, read and report from, with every claim linked to its source.
+- [**PublicCast**](https://forkcommons.org/public-media.html): broadcast, publishing, captioning and audio description for public access stations, arts organizations and video makers. [CuePorch](https://github.com/forkcommons/CuePorch), a self-hosted Vimeo replacement, released version 0.3.0 here.
+- [**TinkerCommons**](https://forkcommons.org/makers.html): workshop management plus local AI design tools that turn a plain description into a checked, printable part.
+- [**Everyday**](https://forkcommons.org/everyday.html): useful software that doesn't fit a single sector, such as research, local AI, patent analysis and small-business tools.
+
+Every product and its current status is listed at [forkcommons.org](https://forkcommons.org). The code lives in three GitHub organizations: this one, [townlight](https://github.com/townlight) and [scottconverse](https://github.com/scottconverse).
+
+### Talk to us
+
+- Ask a question in public by [opening an issue on the site repository](https://github.com/forkcommons/forkcommons.org/issues/new), so others can see the answer too. For one product, use that product's own issue tracker.
+- Email Scott Converse at [sconverse@gmail.com](mailto:sconverse@gmail.com).
+- Want to help, with or without an AI agent? Read the [contributing guide](https://github.com/forkcommons/.github/blob/main/CONTRIBUTING.md).
