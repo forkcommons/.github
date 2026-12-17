@@ -1,13 +1,13 @@
 ## Fork Commons
 
-Free, open-source software for town halls, local newsrooms, public media and shared workshops, held in trust for the public.
+Free, open-source software for town halls, local newsrooms, public media and shared workshops.
 
 When a product people rely on gets bought and squeezed (prices up, staff and features cut), its users are stuck. Fork Commons builds free, open-source alternatives so there is always a way out.
 
 - **Free software**, under licenses that keep it free.
 - **Easy to switch to:** tools that bring your data with you.
 - **Run it yourself, or have it hosted.** Your data and your setup stay yours.
-- **Built to last:** we're forming a nonprofit to hold the code and the name in trust for the public.
+- **Built to last:** we're forming a nonprofit. Once it's incorporated, it will hold the code and the name in trust for the public.
 
 We work with existing open-source projects first and build only where nothing exists.
 
