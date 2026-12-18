@@ -23,6 +23,8 @@ We work with existing open-source projects first and build only where nothing ex
 - [**TinkerCommons**](https://forkcommons.org/makers.html): workshop management plus local AI design tools that turn a plain description into a checked, printable part.
 - [**Everyday**](https://forkcommons.org/everyday.html): useful software that doesn't fit a single sector, such as research, local AI, patent analysis and small-business tools.
 
+TownCompute, community AI your organization runs on its own computers, is at [forkcommons/towncompute](https://github.com/forkcommons/towncompute).
+
 Every product and its current status is listed at [forkcommons.org](https://forkcommons.org). The code lives in three GitHub organizations: this one, [townlight](https://github.com/townlight) and [scottconverse](https://github.com/scottconverse).
 
 ### Talk to us
