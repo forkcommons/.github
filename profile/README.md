@@ -8,6 +8,7 @@ When a product people rely on gets bought and squeezed (prices up, staff and fea
 - **Easy to switch to:** tools that bring your data with you.
 - **Run it yourself, or have it hosted.** Your data and your setup stay yours.
 - **Built to last:** Forkcommons is a Colorado nonprofit corporation that exists to hold the code and the name in trust for the public. Our application for 501(c)(3) tax-exempt status is in process and not yet approved.
+- **Agent-ready by design:** Public data stays open to AI agents without CAPTCHAs or bot walls, while operators control training crawlers and scoped agent tokens locally ([ForkCommons Agent-Ready Standard](https://github.com/forkcommons/.github/blob/main/docs/AGENT-READY-STANDARD.md)).
 
 We work with existing open-source projects first and build only where nothing exists.
 
