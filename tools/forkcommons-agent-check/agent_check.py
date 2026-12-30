@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import http.client
+import ipaddress
 import json
 from pathlib import Path
 import posixpath
 import re
+import socket
 import sys
+import time
 from typing import Any
 import urllib.error
 import urllib.parse
@@ -27,6 +31,7 @@ TOP_ALLOWED_KEYS = frozenset(
         "homepage",
         "repository",
         "agent_readiness_level",
+        "unreleased_main_level",
         "platforms",
         "health_endpoints",
         "doctor_command",
@@ -73,6 +78,14 @@ DEFAULT_FORBIDDEN_PREFIXES = (
 )
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 MUTATING_HTTP_METHODS = frozenset({"post", "put", "patch", "delete", "trace"})
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _sanitize_text(value: Any, max_len: int = 200) -> str:
+    cleaned = _CTRL_CHARS_RE.sub(" ", str(value))
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 3] + "..."
+    return cleaned
 
 
 def _check(name: str, passed: bool, detail: str) -> dict[str, Any]:
@@ -196,6 +209,31 @@ def validate_manifest_data(data: Any) -> dict[str, Any]:
     level_ok = not isinstance(level, bool) and isinstance(level, int) and 0 <= level <= 3
     checks.append(_check("agent_readiness_level", level_ok, f"agent_readiness_level={level!r}"))
 
+    unreleased_ok = True
+    unreleased_val: int | None = None
+    unreleased_detail = "unreleased_main_level not set"
+    if "unreleased_main_level" in data:
+        raw_u = data["unreleased_main_level"]
+        if raw_u is None:
+            unreleased_detail = "unreleased_main_level=None"
+        elif not isinstance(raw_u, bool) and isinstance(raw_u, int) and 0 <= raw_u <= 3:
+            if level_ok and raw_u < level:
+                unreleased_ok = False
+                unreleased_detail = (
+                    f"unreleased_main_level ({raw_u}) must be >= agent_readiness_level ({level})"
+                )
+            else:
+                unreleased_val = raw_u
+                unreleased_detail = f"unreleased_main_level={raw_u}"
+        else:
+            unreleased_ok = False
+            unreleased_detail = f"unreleased_main_level must be integer 0..3 or null, got {raw_u!r}"
+        checks.append(_check("unreleased_main_level", unreleased_ok, unreleased_detail))
+
+    effective_level = (
+        max(level, unreleased_val if unreleased_val is not None else level) if level_ok else -1
+    )
+
     platforms = data.get("platforms")
     plat_ok = isinstance(platforms, list) and len(platforms) >= 1
     plat_err = ""
@@ -261,46 +299,73 @@ def validate_manifest_data(data: Any) -> dict[str, Any]:
     checks.append(_check("health_endpoints", health_ok, f"health_endpoints={health!r}"))
 
     pub = data.get("public_endpoints")
+    pub_reasons: list[str] = []
     pub_ok = isinstance(pub, dict)
-    if pub_ok:
+    if not pub_ok:
+        pub_reasons.append("public_endpoints must be a JSON object")
+    else:
         extra_pub = sorted(k for k in pub if k not in PUBLIC_ALLOWED_KEYS)
-        pub_ok = (
-            not extra_pub
-            and _is_rel_path(pub.get("robots_txt"))
-            and _is_rel_path(pub.get("llms_txt"))
-            and _is_opt_str_or_null(pub.get("openapi_public"), rel_path=True)
-            and _is_opt_str_or_null(pub.get("api_base"), rel_path=True)
-            and _is_opt_str_or_null(pub.get("mcp_public"), rel_path=True)
-            and _is_opt_str_or_null(pub.get("mcp_agent"), rel_path=True)
-        )
-        if pub_ok and level_ok and level >= 2 and not _is_rel_path(pub.get("openapi_public")):
-            pub_ok = False
-        if pub_ok and level_ok and level >= 3 and not (
+        if extra_pub:
+            pub_reasons.append(f"unknown keys: {', '.join(extra_pub)}")
+        if not _is_rel_path(pub.get("robots_txt")):
+            pub_reasons.append(f"invalid robots_txt: {pub.get('robots_txt')!r}")
+        if not _is_rel_path(pub.get("llms_txt")):
+            pub_reasons.append(f"invalid llms_txt: {pub.get('llms_txt')!r}")
+        for opt_k in ("openapi_public", "api_base", "mcp_public", "mcp_agent"):
+            if not _is_opt_str_or_null(pub.get(opt_k), rel_path=True):
+                pub_reasons.append(f"invalid {opt_k}: {pub.get(opt_k)!r}")
+        if not pub_reasons and effective_level >= 2 and not _is_rel_path(pub.get("openapi_public")):
+            pub_reasons.append(
+                f"effective level {effective_level} requires non-null relative path openapi_public"
+            )
+        if not pub_reasons and effective_level >= 3 and not (
             _is_rel_path(pub.get("mcp_public")) or _is_rel_path(pub.get("mcp_agent"))
         ):
-            pub_ok = False
-    checks.append(_check("public_endpoints", pub_ok, f"public_endpoints={pub!r}"))
+            pub_reasons.append(
+                f"effective level {effective_level} requires mcp_public or mcp_agent path"
+            )
+        pub_ok = not pub_reasons
+    checks.append(
+        _check(
+            "public_endpoints",
+            pub_ok,
+            "public_endpoints valid" if pub_ok else "; ".join(pub_reasons),
+        )
+    )
 
     op = data.get("operator_controls")
+    op_reasons: list[str] = []
     op_ok = isinstance(op, dict)
-    if op_ok:
+    if not op_ok:
+        op_reasons.append("operator_controls must be a JSON object")
+    else:
         extra_op = sorted(k for k in op if k not in OPERATOR_ALLOWED_KEYS)
+        if extra_op:
+            op_reasons.append(f"unknown keys: {', '.join(extra_op)}")
+        for bool_k in ("public_agents_default", "ai_training_default", "delegated_agents_default"):
+            if not isinstance(op.get(bool_k), bool):
+                op_reasons.append(f"{bool_k} must be a boolean")
         token_auth = op.get("token_auth")
-        pe = op.get("policy_endpoints")
-        pe_ok = pe is None if "policy_endpoints" not in op else (isinstance(pe, list) and all(_is_rel_path(x) for x in pe))
-        op_ok = (
-            not extra_op
-            and isinstance(op.get("public_agents_default"), bool)
-            and isinstance(op.get("ai_training_default"), bool)
-            and isinstance(op.get("delegated_agents_default"), bool)
-            and isinstance(token_auth, str)
-            and token_auth in VALID_TOKEN_AUTH
-            and pe_ok
-            and _is_opt_str_or_null(op.get("audit_endpoint"), rel_path=True)
+        if not isinstance(token_auth, str) or token_auth not in VALID_TOKEN_AUTH:
+            op_reasons.append(f"invalid token_auth: {token_auth!r}")
+        if "policy_endpoints" in op:
+            pe = op.get("policy_endpoints")
+            if not (isinstance(pe, list) and all(_is_rel_path(x) for x in pe)):
+                op_reasons.append("policy_endpoints must be a list of relative paths")
+        if not _is_opt_str_or_null(op.get("audit_endpoint"), rel_path=True):
+            op_reasons.append(f"invalid audit_endpoint: {op.get('audit_endpoint')!r}")
+        if not op_reasons and effective_level >= 3 and token_auth == "none":
+            op_reasons.append(
+                f"effective level {effective_level} requires token_auth != 'none'"
+            )
+        op_ok = not op_reasons
+    checks.append(
+        _check(
+            "operator_controls",
+            op_ok,
+            "operator_controls valid" if op_ok else "; ".join(op_reasons),
         )
-        if op_ok and level_ok and level >= 3 and token_auth == "none":
-            op_ok = False
-    checks.append(_check("operator_controls", op_ok, f"operator_controls={op!r}"))
+    )
 
     verdict = "PASS" if all(c["passed"] for c in checks) else "FAIL"
     return {"verdict": verdict, "checks": checks}
@@ -336,6 +401,63 @@ class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
 _HTTP_OPENER = urllib.request.build_opener(_SameOriginRedirectHandler)
 
 
+def _check_target_ip_allowed(url: str, *, allow_private: bool) -> str | None:
+    """Block non-loopback private/link-local/metadata/multicast targets unless allow_private=True."""
+    if allow_private:
+        return None
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.hostname
+    if not host:
+        return f"Missing host in URL: {_sanitize_text(url)}"
+    try:
+        ip = ipaddress.ip_address(host)
+        addrs = [ip]
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
+            addrs = [ipaddress.ip_address(info[4][0]) for info in infos]
+        except (OSError, ValueError):
+            return None  # Let HTTP open emit the concrete DNS error.
+    for addr in addrs:
+        if addr.is_loopback:
+            continue
+        mapped = getattr(addr, "ipv4_mapped", None)
+        if mapped is not None and mapped.is_loopback:
+            continue
+        check_addr = mapped if mapped is not None else addr
+        if not check_addr.is_global:
+            return (
+                f"Blocked non-loopback non-global address {addr} "
+                f"for host {_sanitize_text(host)} (pass --allow-private to override)."
+            )
+    return None
+
+
+def _read_bounded_with_deadline(resp: Any, *, timeout: float, deadline: float) -> tuple[bytes | None, str | None]:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None, f"Request exceeded {timeout:.1f}s wall-clock deadline."
+        # Update underlying socket timeout before each read so slow-drip responses cannot stall.
+        sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+        if sock is not None and hasattr(sock, "settimeout"):
+            try:
+                sock.settimeout(max(0.05, remaining))
+            except OSError:
+                pass
+        reader = getattr(resp, "read1", resp.read)
+        chunk = reader(min(65536, MAX_RESPONSE_BYTES + 1 - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > MAX_RESPONSE_BYTES:
+            return None, f"Response exceeded {MAX_RESPONSE_BYTES} bytes limit."
+    return b"".join(chunks), None
+
+
 def _fetch(
     url: str,
     *,
@@ -343,26 +465,32 @@ def _fetch(
     body: bytes | None = None,
     headers: dict[str, str] | None = None,
     timeout: float = 8.0,
+    allow_private: bool = False,
 ) -> tuple[int, dict[str, str], str]:
+    blocked_reason = _check_target_ip_allowed(url, allow_private=allow_private)
+    if blocked_reason:
+        return 0, {}, blocked_reason
+
+    deadline = time.monotonic() + timeout
     req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
     try:
         with _HTTP_OPENER.open(req, timeout=timeout) as resp:
-            raw_bytes = resp.read(MAX_RESPONSE_BYTES + 1)
-            if len(raw_bytes) > MAX_RESPONSE_BYTES:
-                return 0, {}, f"Response exceeded {MAX_RESPONSE_BYTES} bytes limit."
-            raw = raw_bytes.decode("utf-8", errors="replace")
+            raw_bytes, err = _read_bounded_with_deadline(resp, timeout=timeout, deadline=deadline)
+            if err is not None:
+                return 0, {}, err
+            raw = (raw_bytes or b"").decode("utf-8", errors="replace")
             hdrs = {k.lower(): v for k, v in resp.headers.items()}
             return int(resp.status), hdrs, raw
     except urllib.error.HTTPError as exc:
         try:
-            raw_bytes = exc.read(MAX_RESPONSE_BYTES + 1)
-            raw = raw_bytes[:MAX_RESPONSE_BYTES].decode("utf-8", errors="replace")
+            raw_bytes, err = _read_bounded_with_deadline(exc, timeout=timeout, deadline=deadline)
+            raw = (raw_bytes or b"").decode("utf-8", errors="replace") if err is None else ""
             hdrs = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
             return int(exc.code), hdrs, raw
         finally:
             exc.close()
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        return 0, {}, str(exc)
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError) as exc:
+        return 0, {}, _sanitize_text(exc)
 
 
 def _looks_like_html(headers: dict[str, str], body: str) -> bool:
@@ -487,9 +615,18 @@ def _is_path_allowed_by_robots(path: str, allows: list[str], disallows: list[str
 
 
 def _normalize_openapi_path(path: str) -> str:
-    unquoted = urllib.parse.unquote(path)
-    stripped = "/" + unquoted.lstrip("/")
-    return posixpath.normpath(stripped)
+    cur = path
+    for _ in range(16):
+        decoded = urllib.parse.unquote(cur)
+        if decoded == cur:
+            break
+        cur = decoded
+    cur = cur.replace("\\", "/")
+    cur = cur.split("#", 1)[0].split("?", 1)[0]
+    # Strip RFC 3986 matrix params per path segment so "/health;/api/staff/secret" keeps later segments.
+    cur = "/".join(seg.split(";", 1)[0] for seg in cur.split("/"))
+    stripped = "/" + cur.lstrip("/")
+    return posixpath.normpath(stripped).lower()
 
 
 def _find_dangling_component_refs(spec: dict[str, Any]) -> list[str]:
@@ -500,16 +637,27 @@ def _find_dangling_component_refs(spec: dict[str, Any]) -> list[str]:
     def walk(node: Any) -> None:
         if isinstance(node, dict):
             ref = node.get("$ref")
-            if isinstance(ref, str) and ref.startswith("#/components/"):
-                parts = ref.removeprefix("#/components/").split("/", 1)
-                if len(parts) != 2:
-                    dangling.append(ref)
+            if isinstance(ref, str):
+                decoded_ref = ref
+                for _ in range(16):
+                    nxt = urllib.parse.unquote(decoded_ref)
+                    if nxt == decoded_ref:
+                        break
+                    decoded_ref = nxt
+                if not decoded_ref.startswith("#/components/"):
+                    dangling.append(_sanitize_text(ref, 120))
+                elif decoded_ref != ref:
+                    dangling.append(_sanitize_text(ref, 120))
                 else:
-                    section = parts[0]
-                    name = parts[1].replace("~1", "/").replace("~0", "~")
-                    sec_obj = comp_map.get(section)
-                    if not isinstance(sec_obj, dict) or name not in sec_obj:
-                        dangling.append(ref)
+                    parts = ref.removeprefix("#/components/").split("/", 1)
+                    if len(parts) != 2 or parts[0] == "securitySchemes":
+                        dangling.append(_sanitize_text(ref, 120))
+                    else:
+                        section = parts[0]
+                        name = parts[1].replace("~1", "/").replace("~0", "~")
+                        sec_obj = comp_map.get(section)
+                        if not isinstance(sec_obj, dict) or name not in sec_obj:
+                            dangling.append(_sanitize_text(ref, 120))
             for val in node.values():
                 walk(val)
         elif isinstance(node, list):
@@ -517,6 +665,8 @@ def _find_dangling_component_refs(spec: dict[str, Any]) -> list[str]:
                 walk(item)
 
     walk(spec.get("paths"))
+    if isinstance(spec.get("webhooks"), dict):
+        walk(spec.get("webhooks"))
     walk(comp_map)
     return dangling
 
@@ -531,27 +681,29 @@ def verify_live_target(
     expect_public_prefix: str | None = None,
     check_unauth_mcp_path: str | None = None,
     require_mcp_401: bool = False,
+    allow_disabled_mcp: bool = False,
+    allow_private: bool = False,
 ) -> dict[str, Any]:
     base = base_url.rstrip("/")
     parsed_base = urllib.parse.urlsplit(base)
     if parsed_base.scheme not in {"http", "https"} or not parsed_base.netloc:
         return {
             "verdict": "FAIL",
-            "base_url": base,
+            "base_url": _sanitize_text(base),
             "require_level": require_level,
             "checks": [
                 _check(
                     "base_url_scheme",
                     False,
-                    f"base_url must be http:// or https:// with a host: {base!r}",
+                    f"base_url must be http:// or https:// with a host: {_sanitize_text(base)!r}",
                 )
             ],
         }
     checks: list[dict[str, Any]] = []
-    norm_forbidden = tuple(p.rstrip("/") or "/" for p in forbidden_prefixes)
+    norm_forbidden = tuple((p.rstrip("/") or "/").lower() for p in forbidden_prefixes)
 
     # 1. robots.txt
-    r_code, r_hdrs, r_body = _fetch(base + "/robots.txt")
+    r_code, r_hdrs, r_body = _fetch(base + "/robots.txt", allow_private=allow_private)
     groups = _parse_robots_groups(r_body)
     allows, disallows, signals = _effective_robots_rules(groups, "*")
     required_paths = ["/llms.txt"]
@@ -560,35 +712,48 @@ def verify_live_target(
     if expect_public_prefix:
         required_paths.append(expect_public_prefix)
 
-    robots_ok = r_code == 200 and not _looks_like_html(r_hdrs, r_body)
-    if robots_ok:
+    r_is_html = _looks_like_html(r_hdrs, r_body)
+    robots_ok = r_code == 200 and not r_is_html
+    robots_fail_reason = ""
+    if r_code == 0:
+        robots_fail_reason = f", err={_sanitize_text(r_body)}"
+    elif robots_ok:
         for bot in ("*", "Claude-User", "ChatGPT-User", "OAI-SearchBot"):
             b_allows, b_disallows, _ = _effective_robots_rules(groups, bot)
             for req_path in required_paths:
                 if not _is_path_allowed_by_robots(req_path, b_allows, b_disallows):
                     robots_ok = False
+                    robots_fail_reason = f", blocked_bot={bot}, blocked_path={_sanitize_text(req_path)}"
+                    break
+            if not robots_ok:
+                break
+    safe_signals = [_sanitize_text(s, 80) for s in signals[:8]]
+    safe_allows = [_sanitize_text(a, 80) for a in allows[:16]]
+    safe_disallows = [_sanitize_text(d, 80) for d in disallows[:16]]
     checks.append(
         _check(
             "robots_txt",
             robots_ok,
-            f"status={r_code}, html={_looks_like_html(r_hdrs, r_body)}, signals={signals}, allows={allows}, disallows={disallows}",
+            f"status={r_code}, html={r_is_html}, signals={safe_signals}, allows={safe_allows}, disallows={safe_disallows}{robots_fail_reason}",
         )
     )
 
     # 2. llms.txt
-    l_code, l_hdrs, l_body = _fetch(base + "/llms.txt")
-    llms_ok = l_code == 200 and bool(l_body.strip()) and not _looks_like_html(l_hdrs, l_body)
+    l_code, l_hdrs, l_body = _fetch(base + "/llms.txt", allow_private=allow_private)
+    l_is_html = _looks_like_html(l_hdrs, l_body)
+    llms_ok = l_code == 200 and bool(l_body.strip()) and not l_is_html
+    l_err = f", err={_sanitize_text(l_body)}" if l_code == 0 else ""
     checks.append(
         _check(
             "llms_txt",
             llms_ok,
-            f"status={l_code}, html={_looks_like_html(l_hdrs, l_body)}, bytes={len(l_body)}",
+            f"status={l_code}, html={l_is_html}, bytes={len(l_body)}{l_err}",
         )
     )
 
     # 3. health endpoint (Level >= 1)
     if require_level >= 1:
-        h_code, _, h_body = _fetch(base + health_path)
+        h_code, _, h_body = _fetch(base + health_path, allow_private=allow_private)
         h_json_ok = False
         if h_code == 200:
             try:
@@ -596,24 +761,35 @@ def verify_live_target(
                 h_json_ok = isinstance(parsed_h, dict)
             except Exception:
                 h_json_ok = False
+        h_err = f", err={_sanitize_text(h_body)}" if h_code == 0 else ""
         checks.append(
             _check(
                 "health_endpoint",
                 h_json_ok,
-                f"GET {health_path} -> status={h_code}, json_dict={h_json_ok}",
+                f"GET {health_path} -> status={h_code}, json_dict={h_json_ok}{h_err}",
             )
         )
 
     # 4. public OpenAPI (Level >= 2)
     if require_level >= 2:
-        o_code, _, o_body = _fetch(base + public_openapi_path)
+        o_code, _, o_body = _fetch(base + public_openapi_path, allow_private=allow_private)
         o_ok = False
-        detail = f"GET {public_openapi_path} -> status={o_code}"
+        detail = (
+            f"GET {public_openapi_path} -> status={o_code}, err={_sanitize_text(o_body)}"
+            if o_code == 0
+            else f"GET {public_openapi_path} -> status={o_code}"
+        )
         if o_code == 200:
             try:
                 spec = json.loads(o_body)
-                paths = spec.get("paths")
-                if isinstance(spec, dict) and isinstance(paths, dict) and "openapi" in spec:
+                if not isinstance(spec, dict):
+                    detail = "status=200, invalid_openapi=root JSON must be an object"
+                elif "openapi" not in spec:
+                    detail = "status=200, invalid_openapi=missing 'openapi' key"
+                elif not isinstance(spec.get("paths"), dict):
+                    detail = "status=200, invalid_openapi=missing or non-object 'paths' key"
+                else:
+                    paths = spec["paths"]
                     leaked: list[str] = []
                     mutating: list[str] = []
                     for p, item in paths.items():
@@ -622,17 +798,34 @@ def verify_live_target(
                             pref == "/"
                             or norm_p == pref
                             or norm_p.startswith(pref + "/")
+                            or (pref + "/") in (norm_p + "/")
                             for pref in norm_forbidden
                         ):
-                            leaked.append(str(p))
+                            leaked.append(_sanitize_text(p, 120))
                         if isinstance(item, dict):
                             bad_m = [m for m in item if m.lower() in MUTATING_HTTP_METHODS]
                             if bad_m:
-                                mutating.append(f"{p}:{','.join(bad_m)}")
-                    sec_schemes = spec.get("components", {}).get("securitySchemes") if isinstance(spec.get("components"), dict) else None
+                                mutating.append(f"{_sanitize_text(p, 100)}:{','.join(bad_m)}")
+                    webhooks = spec.get("webhooks")
+                    if isinstance(webhooks, dict) and webhooks:
+                        for wk, witem in webhooks.items():
+                            leaked.append(f"webhook:{_sanitize_text(wk, 80)}")
+                            if isinstance(witem, dict):
+                                bad_m = [m for m in witem if m.lower() in MUTATING_HTTP_METHODS]
+                                if bad_m:
+                                    mutating.append(f"webhook:{_sanitize_text(wk, 80)}:{','.join(bad_m)}")
+                    comp_obj = spec.get("components")
+                    path_items = comp_obj.get("pathItems") if isinstance(comp_obj, dict) else None
+                    if isinstance(path_items, dict) and path_items:
+                        for pk, pitem in path_items.items():
+                            if isinstance(pitem, dict):
+                                bad_m = [m for m in pitem if m.lower() in MUTATING_HTTP_METHODS]
+                                if bad_m:
+                                    mutating.append(f"pathItem:{_sanitize_text(pk, 80)}:{','.join(bad_m)}")
+                    sec_schemes = comp_obj.get("securitySchemes") if isinstance(comp_obj, dict) else None
                     has_sec_schemes = bool(sec_schemes)
                     dangling_refs = _find_dangling_component_refs(spec)
-                    expected_clean = expect_public_prefix.rstrip("/") if expect_public_prefix else ""
+                    expected_clean = expect_public_prefix.rstrip("/").lower() if expect_public_prefix else ""
                     has_expected = (
                         True
                         if not expect_public_prefix
@@ -652,12 +845,12 @@ def verify_live_target(
                         and len(paths) > 0
                     )
                     detail = (
-                        f"status=200, openapi={spec.get('openapi')}, paths={len(paths)}, "
+                        f"status=200, openapi={_sanitize_text(spec.get('openapi'), 32)}, paths={len(paths)}, "
                         f"leaked={leaked}, mutating={mutating}, secSchemes={has_sec_schemes}, "
                         f"dangling_refs={dangling_refs}, has_expected={has_expected}"
                     )
             except Exception as exc:
-                detail = f"status={o_code}, json_error={exc}"
+                detail = f"status={o_code}, json_error={_sanitize_text(exc)}"
         checks.append(_check("public_openapi", o_ok, detail))
 
     # 5. Level 3 requires MCP path + strict refusal check when unauthenticated
@@ -671,23 +864,28 @@ def verify_live_target(
         )
     elif check_unauth_mcp_path:
         payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode("utf-8")
-        m_code, _, _ = _fetch(
+        m_code, _, m_body = _fetch(
             base + check_unauth_mcp_path,
             method="POST",
             body=payload,
             headers={"Content-Type": "application/json"},
+            allow_private=allow_private,
         )
-        expected = (401,) if require_mcp_401 else (401, 403)
-        checks.append(
-            _check(
-                "unauth_mcp_rejected",
-                m_code in expected,
-                f"POST {check_unauth_mcp_path} without token -> status={m_code} (expected {expected})",
+        strict_401 = require_mcp_401 or (require_level >= 3 and not allow_disabled_mcp)
+        expected = (401,) if strict_401 else (401, 403)
+        if m_code == 0:
+            mcp_detail = f"POST {check_unauth_mcp_path} without token -> status=0, err={_sanitize_text(m_body)}"
+        elif m_code == 403 and strict_401:
+            mcp_detail = (
+                f"POST {check_unauth_mcp_path} returned 403 (MCP disabled; token lock not tested). "
+                "Enable MCP to test 401 enforcement, or pass --allow-disabled-mcp to accept disabled default."
             )
-        )
+        else:
+            mcp_detail = f"POST {check_unauth_mcp_path} without token -> status={m_code} (expected {expected})"
+        checks.append(_check("unauth_mcp_rejected", m_code in expected, mcp_detail))
 
     verdict = "PASS" if all(c["passed"] for c in checks) else "FAIL"
-    return {"verdict": verdict, "base_url": base, "require_level": require_level, "checks": checks}
+    return {"verdict": verdict, "base_url": _sanitize_text(base), "require_level": require_level, "checks": checks}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -711,10 +909,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_live.add_argument("--expect-public-prefix", default=None)
     p_live.add_argument("--check-unauth-mcp-path", default=None)
-    p_live.add_argument(
+    mcp_flag_group = p_live.add_mutually_exclusive_group()
+    mcp_flag_group.add_argument(
         "--require-mcp-401",
         action="store_true",
-        help="Require strict 401 on unauthenticated MCP check (instead of allowing 403 disabled state).",
+        help="Require strict 401 on unauthenticated MCP check (default for --require-level 3).",
+    )
+    mcp_flag_group.add_argument(
+        "--allow-disabled-mcp",
+        action="store_true",
+        help="Accept HTTP 403 (MCP disabled by default) when verifying Level 3.",
+    )
+    p_live.add_argument(
+        "--allow-private",
+        action="store_true",
+        help="Allow non-loopback private/link-local/metadata IP targets during verify-live.",
     )
 
     args = parser.parse_args(argv)
@@ -731,6 +940,8 @@ def main(argv: list[str] | None = None) -> int:
             expect_public_prefix=args.expect_public_prefix,
             check_unauth_mcp_path=args.check_unauth_mcp_path,
             require_mcp_401=args.require_mcp_401,
+            allow_disabled_mcp=args.allow_disabled_mcp,
+            allow_private=args.allow_private,
         )
     else:
         return 2
