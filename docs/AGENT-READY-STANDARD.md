@@ -34,6 +34,7 @@ Operations that commit public authority, publish journalism, move money, or alte
 
 ### Level 1 — Agent-Installable (Zero-Friction Setup)
 - Publish a valid `install-manifest.json` at the repository root (conforming to [schemas/install-manifest.v1.schema.json](../schemas/install-manifest.v1.schema.json)).
+- **`agent_readiness_level` MUST reflect what the downloadable `version` actually ships.** When higher-level endpoints are implemented on `main` ahead of the next signed release, declare them in the optional `unreleased_main_level` field (must be `>= agent_readiness_level`) instead of raising `agent_readiness_level` prematurely.
 - Include HTTPS download URLs, checksums (`SHA256SUMS`) / code-signing expectations, silent install commands, and non-interactive (`--non-interactive`, `--headless`, or config-file/env) bootstrap instructions so a harness can install without clicking GUI wizards.
 - Expose a deterministic health endpoint (`/health` or `/healthz`) returning JSON (`200 OK`) and a machine-readable diagnostic CLI (`doctor --json`) where applicable.
 
@@ -43,10 +44,10 @@ Operations that commit public authority, publish journalism, move money, or alte
 - Support structured outputs (JSON, RSS/Atom, WebVTT, or Markdown) with citations and provenance intact, plus polite `Retry-After` / rate-limit headers instead of opaque `403` blocks.
 
 ### Level 3 — Agent-Operable Runtime (Operator-Controlled Agency)
-- Provide an operator-managed **Agent Access** control surface (API + UI/CLI):
+- Provide an operator-managed **Agent Access** control surface (API + UI/CLI; an API-only backend on `main` ahead of its UI/CLI must disclose that pending status explicitly in docs and `llms.txt`):
   - Toggle public live-agent access, AI training policy, and delegated agent access.
   - Mint, list, and immediately revoke **scoped, expirable, rate-limited Bearer tokens** (stored hashed, checked in constant time, isolated from browser session+CSRF auth).
-  - Record every agent API/MCP call in a bounded audit log (`token_id`, `token_name`, `method`, `path_or_tool`, `outcome`, `status_code`).
+  - Record every **authenticated** agent API/MCP call in a bounded persisted audit log (`token_id`, `token_name`, `method`, `path_or_tool`, `outcome`, `status_code`), keeping high-volume liveness pings from evicting tool-read records, and track rejected/unauthenticated probes via bounded in-memory counters or rate-limited summaries (avoiding per-request disk-churn DoS).
 - Expose an **MCP endpoint** (`stdio` for desktop tools, Streamable HTTP such as `/mcp` or `/api/v1/agent/mcp` for servers) backed by the exact same policy, scope, and rate-limit enforcement as HTTP endpoints.
 
 ---
@@ -58,4 +59,7 @@ Validate manifests and running instances with the stdlib-only verifier in [tools
 ```bash
 python tools/forkcommons-agent-check/agent_check.py verify-manifest install-manifest.json
 python tools/forkcommons-agent-check/agent_check.py verify-live http://127.0.0.1:8080 --require-level 2
+python tools/forkcommons-agent-check/agent_check.py verify-live http://127.0.0.1:8080 --require-level 3 --check-unauth-mcp-path /api/v1/agent/mcp
 ```
+
+By default, Level 3 `verify-live` requires HTTP `401` on the unauthenticated MCP probe (proving the token lock is active). Pass `--allow-disabled-mcp` only when intentionally checking a server left in its default-disabled `403` posture. Non-loopback private/link-local/metadata IPs are blocked unless `--allow-private` is explicitly supplied.

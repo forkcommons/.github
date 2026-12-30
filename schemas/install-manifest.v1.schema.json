@@ -50,6 +50,11 @@
       "minimum": 0,
       "maximum": 3
     },
+    "unreleased_main_level": {
+      "type": ["integer", "null"],
+      "minimum": 0,
+      "maximum": 3
+    },
     "platforms": {
       "type": "array",
       "minItems": 1,
@@ -172,7 +177,13 @@
   "allOf": [
     {
       "if": {
-        "properties": { "agent_readiness_level": { "minimum": 2 } }
+        "anyOf": [
+          { "properties": { "agent_readiness_level": { "minimum": 2 } } },
+          {
+            "required": ["unreleased_main_level"],
+            "properties": { "unreleased_main_level": { "type": "integer", "minimum": 2 } }
+          }
+        ]
       },
       "then": {
         "properties": {
@@ -187,7 +198,13 @@
     },
     {
       "if": {
-        "properties": { "agent_readiness_level": { "minimum": 3 } }
+        "anyOf": [
+          { "properties": { "agent_readiness_level": { "minimum": 3 } } },
+          {
+            "required": ["unreleased_main_level"],
+            "properties": { "unreleased_main_level": { "type": "integer", "minimum": 3 } }
+          }
+        ]
       },
       "then": {
         "properties": {

@@ -182,8 +182,17 @@ class AgentCheckTests(unittest.TestCase):
                     self._send(404, "text/plain", b"not found")
 
             def do_POST(self) -> None:
+                # Drain request body so Windows TCP stack never resets unread POST sockets.
+                length = int(self.headers.get("Content-Length") or "0")
+                if length > 0:
+                    self.rfile.read(length)
                 if self.path == "/api/v1/agent/mcp":
                     self._send(state["mcp_status"], "application/json", b"{}")
+                elif self.path == "/redirect-cross":
+                    self.send_response(302)
+                    self.send_header("Location", "https://example.invalid/evil")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
                 else:
                     self._send(404, "text/plain", b"not found")
 
@@ -280,19 +289,118 @@ class AgentCheckTests(unittest.TestCase):
             )
             state["robots"] = "User-agent: *\nAllow: /api/public/\n"
 
-            # Planted fault 3: unauthenticated MCP returns 200 instead of 401/403
+            # Planted fault 3: unauthenticated MCP returns 200 instead of 401
             state["mcp_status"] = 200
             bad_mcp = agent_check.verify_live_target(
                 base, require_level=3, check_unauth_mcp_path="/api/v1/agent/mcp"
             )
             self.assertEqual(bad_mcp["verdict"], "FAIL")
+
+            # Planted fault 4: Level 3 with MCP disabled (403) fails unless allow_disabled_mcp=True
+            state["mcp_status"] = 403
+            disabled_fail = agent_check.verify_live_target(
+                base, require_level=3, check_unauth_mcp_path="/api/v1/agent/mcp"
+            )
+            self.assertEqual(disabled_fail["verdict"], "FAIL")
+            self.assertIn("403", disabled_fail["checks"][-1]["detail"])
+            disabled_ok = agent_check.verify_live_target(
+                base,
+                require_level=3,
+                check_unauth_mcp_path="/api/v1/agent/mcp",
+                allow_disabled_mcp=True,
+            )
+            self.assertEqual(disabled_ok["verdict"], "PASS", disabled_ok)
+
+            # Planted fault 5: OpenAPI leak bypasses (case, double-encoding, backslash, matrix param, webhook, external $ref)
+            for bypass_spec in (
+                {"openapi": "3.1.0", "paths": {"/API/STAFF/secret": {"get": {}}}},
+                {"openapi": "3.1.0", "paths": {"/api/%252fstaff/secret": {"get": {}}}},
+                {"openapi": "3.1.0", "paths": {"/api\\staff\\secret": {"get": {}}}},
+                {"openapi": "3.1.0", "paths": {"/api/staff;v=1/secret": {"get": {}}}},
+                {"openapi": "3.1.0", "paths": {"/health": {"get": {}}}, "webhooks": {"staff": {"post": {}}}},
+                {
+                    "openapi": "3.1.0",
+                    "paths": {
+                        "/api/public/catalog": {
+                            "get": {"responses": {"200": {"$ref": "https://evil.example/schema.json"}}}
+                        }
+                    },
+                },
+            ):
+                state["openapi"] = bypass_spec
+                self.assertEqual(
+                    agent_check.verify_live_target(base, require_level=2)["verdict"],
+                    "FAIL",
+                    bypass_spec,
+                )
+
+            # Planted fault 6: robots.txt HTML fallback (plain content-type sniffed)
+            state["openapi"] = {
+                "openapi": "3.1.0",
+                "paths": {"/health": {"get": {}}, "/api/public/catalog": {"get": {}}},
+            }
+            state["robots"] = "<html><body>SPA fallback</body></html>"
+            state["robots_ctype"] = "text/plain"
+            self.assertEqual(
+                agent_check.verify_live_target(base, require_level=2)["verdict"],
+                "FAIL",
+            )
+            state["robots"] = "User-agent: *\nAllow: /api/public/\n"
+
+            # Planted fault 7: 100-iteration loopback POST stability check (Windows socket flake guard)
+            state["mcp_status"] = 401
+            for _ in range(100):
+                res_loop = agent_check.verify_live_target(
+                    base, require_level=3, check_unauth_mcp_path="/api/v1/agent/mcp"
+                )
+                self.assertEqual(res_loop["verdict"], "PASS", res_loop)
         finally:
             server.shutdown()
             server.server_close()
 
-        # Unreachable port returns clean FAIL JSON without raising
+        # Unreachable port returns clean FAIL JSON with error detail (status=0)
         down_res = agent_check.verify_live_target(base, require_level=1)
         self.assertEqual(down_res["verdict"], "FAIL")
+        self.assertIn("err=", down_res["checks"][0]["detail"])
+
+    def test_unreleased_main_level_and_ssrf_and_exit_codes(self) -> None:
+        # unreleased_main_level valid: version ships Level 1, main has Level 3
+        m = valid_manifest()
+        m["agent_readiness_level"] = 1
+        m["unreleased_main_level"] = 3
+        m["public_endpoints"]["mcp_agent"] = "/api/v1/agent/mcp"
+        self.assertEqual(agent_check.validate_manifest_data(m)["verdict"], "PASS")
+
+        # unreleased_main_level < agent_readiness_level must FAIL
+        m_bad = valid_manifest()
+        m_bad["agent_readiness_level"] = 2
+        m_bad["unreleased_main_level"] = 1
+        self.assertEqual(agent_check.validate_manifest_data(m_bad)["verdict"], "FAIL")
+
+        # Metadata IP blocked unless allow_private=True
+        self.assertIsNotNone(
+            agent_check._check_target_ip_allowed("http://169.254.169.254/latest", allow_private=False)
+        )
+        self.assertIsNone(
+            agent_check._check_target_ip_allowed("http://127.0.0.1:8080/health", allow_private=False)
+        )
+        self.assertIsNone(
+            agent_check._check_target_ip_allowed("http://169.254.169.254/latest", allow_private=True)
+        )
+
+        # CLI bad scheme returns exit 1
+        self.assertEqual(agent_check.main(["verify-live", "file:///etc/passwd"]), 1)
+
+        # Same-origin redirect handler rejects cross-origin targets
+        handler = agent_check._SameOriginRedirectHandler()
+        import urllib.request
+        req = urllib.request.Request("http://127.0.0.1:8080/robots.txt")
+        self.assertIsNone(handler.redirect_request(req, None, 302, "Found", {}, "https://evil.invalid/x"))
+
+        # HTML detection helper catches XHTML and text/plain HTML bodies
+        self.assertTrue(agent_check._looks_like_html({"content-type": "application/xhtml+xml"}, "ok"))
+        self.assertTrue(agent_check._looks_like_html({"content-type": "text/plain"}, "  <!DOCTYPE html>"))
+        self.assertFalse(agent_check._looks_like_html({"content-type": "text/plain"}, "User-agent: *"))
 
 
 if __name__ == "__main__":
