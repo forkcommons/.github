@@ -1,0 +1,25 @@
+name: Agent-Check Verifier
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "tools/forkcommons-agent-check/*.py"
+      - "schemas/*.json"
+      - ".github/workflows/agent-check.yml"
+  pull_request:
+    paths:
+      - "tools/forkcommons-agent-check/*.py"
+      - "schemas/*.json"
+      - ".github/workflows/agent-check.yml"
+
+jobs:
+  test-agent-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run agent-check tests
+        run: python -m unittest discover -s tools/forkcommons-agent-check -p "test_*.py" -v
