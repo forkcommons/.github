@@ -34,7 +34,7 @@ Operations that commit public authority, publish journalism, move money, or alte
 
 ### Level 1 — Agent-Installable (Zero-Friction Setup)
 - Publish a valid `install-manifest.json` at the repository root (conforming to [schemas/install-manifest.v1.schema.json](../schemas/install-manifest.v1.schema.json)).
-- **`agent_readiness_level` MUST reflect what the downloadable `version` actually ships.** When higher-level endpoints are implemented on `main` ahead of the next signed release, declare them in the optional `unreleased_main_level` field (must be `>= agent_readiness_level`) instead of raising `agent_readiness_level` prematurely.
+- **`agent_readiness_level` MUST reflect what the downloadable `version` actually ships.** Level 1 installability can be declared for an existing downloadable release before Level 0/2/3 runtime endpoints are included in that release; when higher-level endpoints are implemented on `main` ahead of the next signed release, declare them in the optional `unreleased_main_level` field (must be `>= agent_readiness_level`).
 - Include HTTPS download URLs, checksums (`SHA256SUMS`) / code-signing expectations, silent install commands, and non-interactive (`--non-interactive`, `--headless`, or config-file/env) bootstrap instructions so a harness can install without clicking GUI wizards.
 - Expose a deterministic health endpoint (`/health` or `/healthz`) returning JSON (`200 OK`) and a machine-readable diagnostic CLI (`doctor --json`) where applicable.
 
@@ -59,7 +59,7 @@ Validate manifests and running instances with the stdlib-only verifier in [tools
 ```bash
 python tools/forkcommons-agent-check/agent_check.py verify-manifest install-manifest.json
 python tools/forkcommons-agent-check/agent_check.py verify-live http://127.0.0.1:8080 --require-level 2
-python tools/forkcommons-agent-check/agent_check.py verify-live http://127.0.0.1:8080 --require-level 3 --check-unauth-mcp-path /api/v1/agent/mcp
+python tools/forkcommons-agent-check/agent_check.py verify-live http://127.0.0.1:8080 --require-level 3 --public-openapi-path /api/v1/public/openapi.json --check-unauth-mcp-path /api/v1/agent/mcp
 ```
 
 By default, Level 3 `verify-live` requires HTTP `401` on the unauthenticated MCP probe (proving the token lock is active). Pass `--allow-disabled-mcp` only when intentionally checking a server left in its default-disabled `403` posture. Non-loopback private/link-local/metadata IPs are blocked unless `--allow-private` is explicitly supplied.

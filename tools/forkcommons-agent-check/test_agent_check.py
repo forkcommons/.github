@@ -317,6 +317,9 @@ class AgentCheckTests(unittest.TestCase):
                 {"openapi": "3.1.0", "paths": {"/api/%252fstaff/secret": {"get": {}}}},
                 {"openapi": "3.1.0", "paths": {"/api\\staff\\secret": {"get": {}}}},
                 {"openapi": "3.1.0", "paths": {"/api/staff;v=1/secret": {"get": {}}}},
+                {"openapi": "3.1.0", "paths": {"/health;/api/staff/secret": {"get": {}}}},
+                {"openapi": "3.1.0", "paths": {"/api/public;x=1/../staff/secret": {"get": {}}}},
+                {"openapi": "3.1.0", "paths": {"/api/%25252525252fstaff/secret": {"get": {}}}},
                 {"openapi": "3.1.0", "paths": {"/health": {"get": {}}}, "webhooks": {"staff": {"post": {}}}},
                 {
                     "openapi": "3.1.0",
@@ -377,9 +380,12 @@ class AgentCheckTests(unittest.TestCase):
         m_bad["unreleased_main_level"] = 1
         self.assertEqual(agent_check.validate_manifest_data(m_bad)["verdict"], "FAIL")
 
-        # Metadata IP blocked unless allow_private=True
+        # Metadata IP & CGNAT (100.64.0.0/10) blocked unless allow_private=True
         self.assertIsNotNone(
             agent_check._check_target_ip_allowed("http://169.254.169.254/latest", allow_private=False)
+        )
+        self.assertIsNotNone(
+            agent_check._check_target_ip_allowed("http://100.100.100.200/latest", allow_private=False)
         )
         self.assertIsNone(
             agent_check._check_target_ip_allowed("http://127.0.0.1:8080/health", allow_private=False)

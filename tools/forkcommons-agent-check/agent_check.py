@@ -421,18 +421,41 @@ def _check_target_ip_allowed(url: str, *, allow_private: bool) -> str | None:
     for addr in addrs:
         if addr.is_loopback:
             continue
-        if (
-            addr.is_private
-            or addr.is_link_local
-            or addr.is_reserved
-            or addr.is_multicast
-            or addr.is_unspecified
-        ):
+        mapped = getattr(addr, "ipv4_mapped", None)
+        if mapped is not None and mapped.is_loopback:
+            continue
+        check_addr = mapped if mapped is not None else addr
+        if not check_addr.is_global:
             return (
-                f"Blocked non-loopback private/link-local/metadata address {addr} "
+                f"Blocked non-loopback non-global address {addr} "
                 f"for host {_sanitize_text(host)} (pass --allow-private to override)."
             )
     return None
+
+
+def _read_bounded_with_deadline(resp: Any, *, timeout: float, deadline: float) -> tuple[bytes | None, str | None]:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None, f"Request exceeded {timeout:.1f}s wall-clock deadline."
+        # Update underlying socket timeout before each read so slow-drip responses cannot stall.
+        sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+        if sock is not None and hasattr(sock, "settimeout"):
+            try:
+                sock.settimeout(max(0.05, remaining))
+            except OSError:
+                pass
+        reader = getattr(resp, "read1", resp.read)
+        chunk = reader(min(65536, MAX_RESPONSE_BYTES + 1 - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > MAX_RESPONSE_BYTES:
+            return None, f"Response exceeded {MAX_RESPONSE_BYTES} bytes limit."
+    return b"".join(chunks), None
 
 
 def _fetch(
@@ -452,26 +475,16 @@ def _fetch(
     req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
     try:
         with _HTTP_OPENER.open(req, timeout=timeout) as resp:
-            chunks: list[bytes] = []
-            total = 0
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return 0, {}, f"Request exceeded {timeout:.1f}s wall-clock deadline."
-                chunk = resp.read(min(65536, MAX_RESPONSE_BYTES + 1 - total))
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                total += len(chunk)
-                if total > MAX_RESPONSE_BYTES:
-                    return 0, {}, f"Response exceeded {MAX_RESPONSE_BYTES} bytes limit."
-            raw = b"".join(chunks).decode("utf-8", errors="replace")
+            raw_bytes, err = _read_bounded_with_deadline(resp, timeout=timeout, deadline=deadline)
+            if err is not None:
+                return 0, {}, err
+            raw = (raw_bytes or b"").decode("utf-8", errors="replace")
             hdrs = {k.lower(): v for k, v in resp.headers.items()}
             return int(resp.status), hdrs, raw
     except urllib.error.HTTPError as exc:
         try:
-            raw_bytes = exc.read(MAX_RESPONSE_BYTES + 1)
-            raw = raw_bytes[:MAX_RESPONSE_BYTES].decode("utf-8", errors="replace")
+            raw_bytes, err = _read_bounded_with_deadline(exc, timeout=timeout, deadline=deadline)
+            raw = (raw_bytes or b"").decode("utf-8", errors="replace") if err is None else ""
             hdrs = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
             return int(exc.code), hdrs, raw
         finally:
@@ -603,13 +616,15 @@ def _is_path_allowed_by_robots(path: str, allows: list[str], disallows: list[str
 
 def _normalize_openapi_path(path: str) -> str:
     cur = path
-    for _ in range(5):
+    for _ in range(16):
         decoded = urllib.parse.unquote(cur)
         if decoded == cur:
             break
         cur = decoded
     cur = cur.replace("\\", "/")
-    cur = cur.split("#", 1)[0].split("?", 1)[0].split(";", 1)[0]
+    cur = cur.split("#", 1)[0].split("?", 1)[0]
+    # Strip RFC 3986 matrix params per path segment so "/health;/api/staff/secret" keeps later segments.
+    cur = "/".join(seg.split(";", 1)[0] for seg in cur.split("/"))
     stripped = "/" + cur.lstrip("/")
     return posixpath.normpath(stripped).lower()
 
@@ -624,7 +639,7 @@ def _find_dangling_component_refs(spec: dict[str, Any]) -> list[str]:
             ref = node.get("$ref")
             if isinstance(ref, str):
                 decoded_ref = ref
-                for _ in range(3):
+                for _ in range(16):
                     nxt = urllib.parse.unquote(decoded_ref)
                     if nxt == decoded_ref:
                         break
@@ -783,6 +798,7 @@ def verify_live_target(
                             pref == "/"
                             or norm_p == pref
                             or norm_p.startswith(pref + "/")
+                            or (pref + "/") in (norm_p + "/")
                             for pref in norm_forbidden
                         ):
                             leaked.append(_sanitize_text(p, 120))
@@ -893,12 +909,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_live.add_argument("--expect-public-prefix", default=None)
     p_live.add_argument("--check-unauth-mcp-path", default=None)
-    p_live.add_argument(
+    mcp_flag_group = p_live.add_mutually_exclusive_group()
+    mcp_flag_group.add_argument(
         "--require-mcp-401",
         action="store_true",
         help="Require strict 401 on unauthenticated MCP check (default for --require-level 3).",
     )
-    p_live.add_argument(
+    mcp_flag_group.add_argument(
         "--allow-disabled-mcp",
         action="store_true",
         help="Accept HTTP 403 (MCP disabled by default) when verifying Level 3.",

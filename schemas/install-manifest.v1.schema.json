@@ -53,7 +53,8 @@
     "unreleased_main_level": {
       "type": ["integer", "null"],
       "minimum": 0,
-      "maximum": 3
+      "maximum": 3,
+      "description": "Optional level implemented on unreleased main ahead of the downloadable version; must be >= agent_readiness_level (enforced below for levels 1-3 and by agent_check.py)."
     },
     "platforms": {
       "type": "array",
@@ -227,6 +228,18 @@
           }
         }
       }
+    },
+    {
+      "if": { "properties": { "agent_readiness_level": { "const": 1 } }, "required": ["agent_readiness_level"] },
+      "then": { "properties": { "unreleased_main_level": { "anyOf": [{ "type": "null" }, { "type": "integer", "minimum": 1 }] } } }
+    },
+    {
+      "if": { "properties": { "agent_readiness_level": { "const": 2 } }, "required": ["agent_readiness_level"] },
+      "then": { "properties": { "unreleased_main_level": { "anyOf": [{ "type": "null" }, { "type": "integer", "minimum": 2 }] } } }
+    },
+    {
+      "if": { "properties": { "agent_readiness_level": { "const": 3 } }, "required": ["agent_readiness_level"] },
+      "then": { "properties": { "unreleased_main_level": { "anyOf": [{ "type": "null" }, { "type": "integer", "minimum": 3 }] } } }
     }
   ]
 }
